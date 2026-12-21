@@ -44,10 +44,12 @@ const RENDER_QUANTUM_FRAMES = 128;
 const FADE_IN_FRAMES = 1024;
 
 /**
- * Once a model has forgotten its input, the 10 Hz DC blocker behind it takes
- * this long to decay by 136 dB.
+ * A model that has forgotten its input puts out a constant, which leaves the
+ * decay of the 10 Hz DC blocker behind it: done when it is inaudible (below
+ * -120 dB), and by 136 dB in this long.
  */
 const DC_BLOCKER_FRAMES = sampleRate / 4;
+const INAUDIBLE = 1e-6;
 
 // One wasm module per worklet scope, created on the first node's init.
 let modulePromise: Promise<NamEngineModule> | null = null;
@@ -96,7 +98,7 @@ class NamProcessor extends AudioWorkletProcessor {
   private fadeInRemaining = 0;
 
   // Without an input a model runs on silence for as long as it takes to
-  // settle. Frames it takes, and frames left; it is loaded settled.
+  // settle. Frames it takes at most, and frames left; it is loaded settled.
   private settleFrames = 0;
   private unsettledFrames = 0;
   // The frame after the last one rendered.
@@ -297,6 +299,13 @@ class NamProcessor extends AudioWorkletProcessor {
     buffer.fill(0, 0, frames);
     module._nam_process(this.instanceId, frames);
     this.unsettledFrames = Math.max(0, this.unsettledFrames - frames);
+    if (
+      this.unsettledFrames < DC_BLOCKER_FRAMES &&
+      Math.abs(buffer[frames - 1]) < INAUDIBLE &&
+      this.fadeInRemaining === 0
+    ) {
+      this.unsettledFrames = 0;
+    }
     return buffer;
   }
 

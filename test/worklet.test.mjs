@@ -276,26 +276,27 @@ for (const name of ['deluxe.nam', '5153.nam']) {
 
 const json = await model('5153.nam');
 
-// The work is bounded: what the model remembers, and a quarter of a second for
-// the DC blocker. Rendered or not.
+// The work is bounded: what the model remembers, and no more than a quarter of
+// a second for the DC blocker. Rendered or not.
 for (const [name, file, memory] of [
   ['A1', await model('deluxe.nam'), 4092],
   ['A2', json, 6346],
   ['half-second echo', JSON.stringify(echo(24001)), 24001],
 ]) {
-  const quanta = Math.ceil((memory + SAMPLE_RATE / 4) / QUANTUM);
+  const least = Math.ceil(memory / QUANTUM);
+  const most = Math.ceil((memory + SAMPLE_RATE / 4) / QUANTUM);
   for (const rendered of [true, false]) {
     const scope = new Scope();
     const node = await scope.node(file);
     scope.render(10, [node, note]);
     scope.modelRuns = 0;
     // Out of the graph, the first quantum missed is noticed in the next.
-    scope.render(quanta + 1, ...(rendered ? [[node, null]] : []));
+    scope.render(most + 1, ...(rendered ? [[node, null]] : []));
     const settling = scope.modelRuns;
     scope.render(100, ...(rendered ? [[node, null]] : []));
     check(
       `${name}, ${rendered ? 'no input' : 'cut off'}: settles, then idles`,
-      settling === quanta && scope.modelRuns === settling,
+      settling >= least && settling <= most && scope.modelRuns === settling,
       `${settling} quanta`
     );
   }
@@ -364,7 +365,10 @@ for (const quantum of [QUANTUM, 32]) {
 
     scope.render(2, [node, note], [reference, note]);
     rest();
-    check(`${label}: a note cut mid-fade leaves no fade`, both(note) === 0);
+    check(
+      `${label}: a note cut mid-fade leaves no fade`,
+      both(note) < INAUDIBLE
+    );
 
     await node.loadModel('{"not": "a model"}').then(
       () => check(`${label}: a bad model is rejected`, false),
