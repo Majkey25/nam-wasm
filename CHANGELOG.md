@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A `NamNode` whose input stopped or was disconnected froze mid-note, and
+  played the rest of that note when it was next used. It now rings out as it
+  does on a silent input, then goes idle.
+
 ## 4.1.1
 
 ### Changed

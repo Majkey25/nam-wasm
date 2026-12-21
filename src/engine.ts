@@ -263,6 +263,9 @@ export class NamEngine {
           })(),
           context.audioWorklet.addModule(workletUrl),
         ]);
+        // A silent node that is always rendered, to settle the models of
+        // nodes that are not (see settleIfNotRendered() in worklet.ts).
+        new NamNode(context).connect(context.destination);
         return new NamEngine(context, wasmBytes);
       })();
       enginesByContext.set(context, promise);

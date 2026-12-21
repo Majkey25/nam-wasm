@@ -44,7 +44,7 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node test/engine.smoke.mjs",
+    "test": "node test/engine.smoke.mjs && node test/worklet.test.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prepublishOnly": "npm run format:check && npm run typecheck && npm test && npm run build"
