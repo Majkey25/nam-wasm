@@ -7,6 +7,7 @@
  * No SharedArrayBuffer, no cross-origin isolation requirement, one small
  * growable heap.
  */
+import { modelMemoryFrames } from './memory';
 import {
   INPUT_GAIN,
   NAM_PROCESSOR_NAME,
@@ -129,6 +130,7 @@ export class NamNode extends AudioWorkletNodeBase {
       json,
       // Negative means full model (mirrors the C API).
       slimSize: options?.slimSize ?? -1,
+      memoryFrames: modelMemoryFrames(json, this.context.sampleRate),
     });
     this.info = modelInfo as NamModelInfo;
     return this.info;
@@ -264,7 +266,7 @@ export class NamEngine {
           context.audioWorklet.addModule(workletUrl),
         ]);
         // A silent node that is always rendered, to settle the models of
-        // nodes that are not (see settleIfNotRendered() in worklet.ts).
+        // nodes that are not (see settleNotRendered() in worklet.ts).
         new NamNode(context).connect(context.destination);
         return new NamEngine(context, wasmBytes);
       })();

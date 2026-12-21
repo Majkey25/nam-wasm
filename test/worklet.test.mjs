@@ -1,9 +1,9 @@
-// Node test for the worklet processor (no browser required).
+// Node test for NamNode and its worklet processor (no browser required).
 //
-// Bundles src/worklet.ts, runs it in a stand-in for AudioWorkletGlobalScope
-// and renders real models quantum by quantum. A node whose input goes away
-// must sound like one that is fed silence, and must stop working once it has
-// settled.
+// Bundles the package and the worklet, runs the latter in a stand-in for
+// AudioWorkletGlobalScope and renders real models quantum by quantum. A node
+// whose input goes away must sound like one that is fed silence, and must stop
+// working once it has settled.
 //
 // Usage: npm test
 import { readFile } from 'node:fs/promises';
@@ -16,7 +16,7 @@ const file = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const SAMPLE_RATE = 48000;
 const QUANTUM = 128;
 /** Longer than a model in the library takes to settle. */
-const REST = 240;
+const REST = 160;
 
 let failures = 0;
 function check(name, ok, detail = '') {
@@ -25,68 +25,75 @@ function check(name, ok, detail = '') {
   if (!ok) failures++;
 }
 
-const bundle = await build({
-  entryPoints: [file('src/worklet.ts')],
-  bundle: true,
-  write: false,
-  format: 'iife',
-  target: 'es2020',
-  external: ['node:*'],
-  logLevel: 'error',
-  // The glue reads import.meta only under Node, which the scope below is not.
-  logOverride: { 'empty-import-meta': 'silent' },
-});
+const bundle = async (entry, options) => {
+  const { outputFiles } = await build({
+    entryPoints: [file(entry)],
+    bundle: true,
+    write: false,
+    target: 'es2020',
+    external: ['node:*'],
+    logLevel: 'error',
+    // The glue reads import.meta only under Node, which the scope below is not.
+    logOverride: { 'empty-import-meta': 'silent' },
+    ...options,
+  });
+  return outputFiles[0].text;
+};
+const workletCode = await bundle('src/worklet.ts', { format: 'iife' });
 const wasmBytes = await readFile(file('src/wasm/nam-engine.wasm'));
 const model = async name => readFile(file(`library/models/${name}`), 'utf8');
 
-/** One AudioWorkletGlobalScope: its processors share a clock and a module. */
+// The browser, as far as NamEngine uses it.
+globalThis.fetch = async () => new Response(wasmBytes);
+globalThis.AudioWorkletNode = class {
+  parameters = new Map(
+    ['inputGain', 'outputGain'].map(name => [name, { value: 1 }])
+  );
+
+  constructor(scope) {
+    this.context = scope;
+    this.processor = new scope.Processor();
+    const { port } = this.processor;
+    this.port = { postMessage: data => port.onmessage({ data }) };
+    port.postMessage = data => this.port.onmessage({ data });
+    scope.silentNode ??= this;
+  }
+
+  connect() {}
+  disconnect() {}
+};
+const { NamEngine } = await import(
+  `data:text/javascript,${encodeURIComponent(await bundle('src/index.ts', { format: 'esm' }))}`
+);
+
+/** An AudioContext: its processors share a clock and a wasm module. */
 class Scope {
+  destination = {};
+  audioWorklet = { addModule: async () => {} };
   frame = 0;
   /** nam_process() calls made so far, by any processor. */
   modelRuns = 0;
 
-  constructor(quantum = QUANTUM) {
+  constructor({ quantum = QUANTUM, sampleRate = SAMPLE_RATE } = {}) {
     this.quantum = quantum;
-    class AudioWorkletProcessor {
-      port = { onmessage: null, postMessage: m => this.port.reply(m) };
-    }
+    this.sampleRate = sampleRate;
     const scope = {
-      sampleRate: SAMPLE_RATE,
-      AudioWorkletProcessor,
+      sampleRate,
+      AudioWorkletProcessor: class {
+        port = {};
+      },
       registerProcessor: (_, ctor) => (this.Processor = ctor),
     };
     Object.defineProperty(scope, 'currentFrame', { get: () => this.frame });
-    vm.runInNewContext(bundle.outputFiles[0].text, scope);
+    vm.runInNewContext(workletCode, scope);
   }
 
-  /** What NamNode does: a processor, initialized, with a model. */
   async node(json) {
-    const processor = new this.Processor();
-    const node = {
-      inputGain: 1,
-      outputGain: 1,
-      send: message =>
-        new Promise((resolve, reject) => {
-          processor.port.reply = r => (r.ok ? resolve(r) : reject(r.error));
-          processor.port.onmessage({ data: { requestId: 0, ...message } });
-        }),
-      /** One quantum. `input` is a function of the frame, or null for none. */
-      render: input => {
-        const output = new Float32Array(this.quantum).fill(NaN);
-        const inputs = input
-          ? [output.map((_, i) => input(this.frame + i))]
-          : [];
-        node.alive = processor.process([inputs], [[output]], {
-          inputGain: [node.inputGain],
-          outputGain: [node.outputGain],
-        });
-        return output;
-      },
-    };
-    await node.send({ type: 'init', wasmBytes });
-    if (json) await node.send({ type: 'load-model', json, slimSize: -1 });
+    const engine = await NamEngine.attach(this, { assetBaseUrl: 'http://x/' });
+    const node = await engine.createNode();
+    if (json) await node.loadModel(json);
     if (!this.module) {
-      this.module = processor.module;
+      this.module = node.processor.module;
       const run = this.module._nam_process;
       this.module._nam_process = (...args) => {
         this.modelRuns++;
@@ -96,12 +103,28 @@ class Scope {
     return node;
   }
 
-  /** Render `quanta`, each `[node, input]` pair in turn; one output each. */
+  /** One quantum of a node. `input`: a function of the frame; null for none. */
+  renderNode(node, input) {
+    const output = new Float32Array(this.quantum).fill(NaN);
+    const inputs = input ? [output.map((_, i) => input(this.frame + i))] : [];
+    node.alive = node.processor.process([inputs], [[output]], {
+      inputGain: [node.inputGain.value],
+      outputGain: [node.outputGain.value],
+    });
+    return output;
+  }
+
+  /**
+   * Render `quanta` of the `[node, input]` pairs; one output each. A node
+   * that is left out is cut off from the destination: the browser renders the
+   * engine's own node, but not that one.
+   */
   render(quanta, ...pairs) {
     const outputs = pairs.map(() => new Float32Array(quanta * this.quantum));
     for (let q = 0; q < quanta; q++) {
+      this.renderNode(this.silentNode, null);
       pairs.forEach(([node, input], i) =>
-        outputs[i].set(node.render(input), q * this.quantum)
+        outputs[i].set(this.renderNode(node, input), q * this.quantum)
       );
       this.frame += this.quantum;
     }
@@ -115,6 +138,27 @@ const silence = () => 0;
 const peak = samples => samples.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
 const difference = (a, b) => peak(a.map((x, i) => x - b[i]));
 const db = x => (x === 0 ? '-inf dB' : `${(20 * Math.log10(x)).toFixed(0)} dB`);
+
+const linear = weights => ({
+  version: '0.7.0',
+  architecture: 'Linear',
+  config: { receptive_field: weights.length, bias: false },
+  weights,
+  sample_rate: 48000,
+});
+const echo = frames =>
+  linear(Array.from({ length: frames }, (_, i) => +(i === frames - 1)));
+const noise = i => (Math.sin(i * 12.9898) * 43758.5453) % 1;
+const reverb = linear(
+  Array.from({ length: 48000 }, (_, i) => 0.025 * noise(i) * 0.9998 ** i)
+);
+const wrap = (architecture, config) => ({
+  version: '0.7.0',
+  architecture,
+  config,
+  weights: [],
+  sample_rate: 48000,
+});
 
 /** Below this nothing is heard: -100 dB. */
 const INAUDIBLE = 1e-5;
@@ -166,19 +210,16 @@ for (const name of ['deluxe.nam', '5153.nam']) {
     );
   }
 
-  // Cut off from the destination a node is not rendered at all. Another one
-  // that is rendered settles it.
+  // The same, cut off from the destination.
   {
     const scope = new Scope();
     const node = await scope.node(json);
-    const other = await scope.node();
     const reference = await scope.node(json);
-    scope.render(60, [node, note], [other, null], [reference, note]);
-    scope.render(REST, [other, null], [reference, silence]);
-    const [attack, , expected] = scope.render(
-      100,
+    scope.render(60, [node, note], [reference, note]);
+    scope.render(REST, [reference, silence]);
+    const [attack, expected] = scope.render(
+      60,
       [node, note],
-      [other, null],
       [reference, note]
     );
     check(
@@ -189,149 +230,158 @@ for (const name of ['deluxe.nam', '5153.nam']) {
   }
 }
 
-const json = await model('deluxe-a2.nam');
+// Models that hear further back than a library model, and one that says
+// nothing until long after the note.
+{
+  const models = {
+    'half-second echo': echo(24001),
+    'one-second reverb': reverb,
+    'two echoes in sequence': wrap('Sequential', {
+      models: [echo(20001), echo(20001)],
+    }),
+    'an echo in a container': wrap('SlimmableContainer', {
+      submodels: [
+        { max_value: 0.5, model: echo(101) },
+        { max_value: 1, model: echo(24001) },
+      ],
+    }),
+  };
+  const cases = Object.entries(models).map(m => [...m, 48000]);
+  cases.push(['half-second echo at 96 kHz', echo(24001), 96000]);
+  for (const [name, model, sampleRate] of cases) {
+    for (const rendered of [true, false]) {
+      const scope = new Scope({ sampleRate });
+      const node = await scope.node(JSON.stringify(model));
+      const reference = await scope.node(JSON.stringify(model));
+      const rest = quanta =>
+        scope
+          .render(
+            quanta,
+            [reference, silence],
+            ...(rendered ? [[node, null]] : [])
+          )
+          .reverse();
+      scope.render(20, [node, note], [reference, note]);
+      const [tail, silentTail] = rest(750);
+      const [replay] = scope.render(400, [node, silence], [reference, silence]);
+      check(
+        `${name}, ${rendered ? 'no input' : 'cut off'}: rings out, then silent`,
+        peak(replay) < INAUDIBLE &&
+          (!rendered || difference(tail, silentTail) < INAUDIBLE),
+        `replay ${db(peak(replay))}`
+      );
+    }
+  }
+}
 
-// The work stops.
+const json = await model('5153.nam');
+
+// The work is bounded: what the model remembers, and a quarter of a second for
+// the DC blocker. Rendered or not.
+for (const [name, file, memory] of [
+  ['A1', await model('deluxe.nam'), 4092],
+  ['A2', json, 6346],
+  ['half-second echo', JSON.stringify(echo(24001)), 24001],
+]) {
+  const quanta = Math.ceil((memory + SAMPLE_RATE / 4) / QUANTUM);
+  for (const rendered of [true, false]) {
+    const scope = new Scope();
+    const node = await scope.node(file);
+    scope.render(10, [node, note]);
+    scope.modelRuns = 0;
+    // Out of the graph, the first quantum missed is noticed in the next.
+    scope.render(quanta + 1, ...(rendered ? [[node, null]] : []));
+    const settling = scope.modelRuns;
+    scope.render(100, ...(rendered ? [[node, null]] : []));
+    check(
+      `${name}, ${rendered ? 'no input' : 'cut off'}: settles, then idles`,
+      settling === quanta && scope.modelRuns === settling,
+      `${settling} quanta`
+    );
+  }
+}
+
+// Nothing to settle, nothing to do.
 {
   const scope = new Scope();
+  const empty = await scope.node();
   const node = await scope.node(json);
-  scope.render(100, [node, null]);
-  check('a loaded node without input does no work', scope.modelRuns === 0);
+  const [silent] = scope.render(100, [empty, null], [node, null]);
+  scope.render(100);
+  check(
+    'nodes that never played do no work',
+    scope.modelRuns === 0 && peak(silent) === 0
+  );
+
   scope.render(10, [node, note]);
-  await node.send({ type: 'load-model', json, slimSize: -1 });
+  await node.loadModel(json);
   scope.modelRuns = 0;
   scope.render(100, [node, null]);
   check('nor does one that changed its model', scope.modelRuns === 0);
+
   scope.render(10, [node, note]);
+  await node.unloadModel();
   scope.modelRuns = 0;
-  scope.render(REST, [node, null]);
-  const settling = scope.modelRuns;
-  scope.render(REST, [node, null]);
-  check(
-    'a node that lost its input settles and stops',
-    settling > 0 && settling < REST && scope.modelRuns === settling,
-    `${settling} quanta`
-  );
-}
-
-// A model that sounds for longer than that is not cut short: here a reverb,
-// one second of decaying noise.
-{
-  const seed = i => Math.sin(i * 12.9898) * 43758.5453;
-  const reverb = JSON.stringify({
-    version: '0.7.0',
-    architecture: 'Linear',
-    config: { receptive_field: SAMPLE_RATE, bias: false },
-    weights: Array.from(
-      { length: SAMPLE_RATE },
-      (_, i) => 0.05 * (seed(i) - Math.floor(seed(i)) - 0.5) * 0.9998 ** i
-    ),
-    sample_rate: SAMPLE_RATE,
-  });
-  const scope = new Scope();
-  const node = await scope.node(reverb);
-  const reference = await scope.node(reverb);
-  scope.render(60, [node, note], [reference, note]);
-  const [tail, expected] = scope.render(
-    2 * REST,
-    [node, null],
-    [reference, silence]
-  );
-  const late = tail.subarray(REST * QUANTUM);
-  check(
-    'a long tail rings to its end',
-    peak(late) > 10 * INAUDIBLE && difference(tail, expected) < INAUDIBLE,
-    `${db(peak(late))} after ${REST} quanta`
-  );
-  scope.render(REST, [node, null]);
-  scope.modelRuns = 0;
-  scope.render(REST, [node, null]);
-  check('and then stops', scope.modelRuns === 0);
-}
-
-// Quanta shorter than 128 frames.
-{
-  const scope = new Scope(32);
-  const node = await scope.node(json);
-  const reference = await scope.node(json);
-  const other = await scope.node();
-  const run = (quanta, input, silent = input) =>
-    scope.render(quanta, [node, input], [reference, silent]);
-  run(240, note);
-  run(REST * 4, null, silence);
-  const [attack, expected] = run(240, note);
-  check('short quanta settle', difference(attack, expected) < INAUDIBLE);
-  scope.render(REST * 4, [other, null], [reference, silence]);
-  const [back, expectedBack] = run(240, note);
-  check(
-    'short quanta settle out of the graph',
-    difference(back, expectedBack) < INAUDIBLE
-  );
-}
-
-// Gains set during a rest are in place when the note starts.
-{
-  const scope = new Scope();
-  const node = await scope.node(json);
-  const reference = await scope.node(json);
-  const both = (quanta, input, silent = input) =>
-    scope.render(quanta, [node, input], [reference, silent]);
-  both(60, note);
-  both(REST, null, silence);
-  for (const n of [node, reference]) {
-    n.inputGain = 0.25;
-    n.outputGain = 3;
-  }
-  both(2, null, silence);
-  const [attack, expected] = both(60, note);
-  check(
-    'gains follow their parameters during a rest',
-    difference(attack, expected) < INAUDIBLE,
-    `error ${db(difference(attack, expected))}`
-  );
-}
-
-// Model changes and disposal while a note is ringing out.
-{
-  const scope = new Scope();
-  const node = await scope.node(json);
-  const reference = await scope.node(json);
-  const both = (quanta, input, silent = input) =>
-    scope.render(quanta, [node, input], [reference, silent]);
-
-  both(60, note);
-  await node
-    .send({ type: 'load-model', json: '{"not": "a model"}', slimSize: -1 })
-    .then(
-      () => check('a bad model is rejected', false),
-      () => check('a bad model is rejected', true)
-    );
-  const [tail, expected] = both(REST, null, silence);
-  check(
-    'a failed load leaves the note ringing out',
-    peak(tail) > 0.01 && difference(tail, expected) < INAUDIBLE
-  );
-
-  scope.render(60, [node, note]);
-  await node.send({ type: 'unload-model' });
   const [unloaded] = scope.render(10, [node, null]);
   const [through] = scope.render(10, [node, note]);
   check(
     'an unloaded node is silent, then passes its input through',
-    peak(unloaded) === 0 && Math.abs(peak(through) - 0.5) < 1e-3
+    scope.modelRuns === 0 &&
+      peak(unloaded) === 0 &&
+      Math.abs(peak(through) - 0.5) < 1e-3
   );
 
-  await node.send({ type: 'load-model', json, slimSize: -1 });
-  scope.render(60, [node, note]);
-  await node.send({ type: 'destroy' });
-  node.render(null);
-  scope.render(1, [reference, null]);
+  await node.loadModel(json);
+  scope.render(10, [node, note]);
+  await node.dispose();
   scope.modelRuns = 0;
-  scope.render(10, [reference, silence]);
+  scope.render(100);
+  scope.renderNode(node, null);
   check(
-    'a disposed node stops for good',
-    node.alive === false && scope.modelRuns === 10
+    'a node disposed of mid-note stops for good',
+    node.alive === false && scope.modelRuns === 0
   );
+}
+
+// What else goes on during a rest: a fade-in after a load is over, gains are
+// in place, a bad model changes nothing. In quanta shorter than 128 frames too.
+for (const quantum of [QUANTUM, 32]) {
+  for (const rendered of [true, false]) {
+    const scope = new Scope({ quantum });
+    const node = await scope.node(json);
+    const reference = await scope.node(json);
+    const both = input => {
+      const [a, b] = scope.render(60, [node, input], [reference, input]);
+      return difference(a, b);
+    };
+    const rest = () =>
+      scope.render(
+        (REST * QUANTUM) / quantum,
+        [reference, silence],
+        ...(rendered ? [[node, null]] : [])
+      );
+    const label = `${quantum} frames, ${rendered ? 'no input' : 'cut off'}`;
+
+    scope.render(2, [node, note], [reference, note]);
+    rest();
+    check(`${label}: a note cut mid-fade leaves no fade`, both(note) === 0);
+
+    await node.loadModel('{"not": "a model"}').then(
+      () => check(`${label}: a bad model is rejected`, false),
+      () => {}
+    );
+    rest();
+    check(`${label}: a bad model changes nothing`, both(note) < INAUDIBLE);
+
+    if (!rendered) continue;
+    rest();
+    for (const n of [node, reference]) {
+      n.inputGain.value = 0.25;
+      n.outputGain.value = 3;
+    }
+    rest();
+    check(`${label}: gains are in place`, both(note) < INAUDIBLE);
+  }
 }
 
 console.log(

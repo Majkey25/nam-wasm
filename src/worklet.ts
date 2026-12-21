@@ -44,18 +44,31 @@ const RENDER_QUANTUM_FRAMES = 128;
 const FADE_IN_FRAMES = 1024;
 
 /**
- * Without an input a model runs on silence until it has been inaudible (below
- * -100 dB) for this long, ~340 ms at 48 kHz. By then it has forgotten what it
- * last played: an A2 model looks back 6347 frames.
+ * Once a model has forgotten its input, the 10 Hz DC blocker behind it takes
+ * this long to decay by 136 dB.
  */
-const SETTLE_FRAMES = 16384;
-const INAUDIBLE = 1e-5;
+const DC_BLOCKER_FRAMES = sampleRate / 4;
 
 // One wasm module per worklet scope, created on the first node's init.
 let modulePromise: Promise<NamEngineModule> | null = null;
 
-// The scope's initialized processors.
+// The scope's initialized processors, and the frame they were last checked.
 const processors: NamProcessor[] = [];
+let checkedFrame = -1;
+
+/**
+ * A browser may not call process() on a node that only feeds nodes cut off
+ * from the destination, and its model would hold the last note until they are
+ * connected again. The first processor rendered in a quantum runs the silence
+ * for the ones that were not in the last.
+ */
+function settleNotRendered(): void {
+  if (checkedFrame === currentFrame) return;
+  checkedFrame = currentFrame;
+  for (let i = 0; i < processors.length; i++) {
+    processors[i].settleIfNotRendered();
+  }
+}
 
 const dbToLinear = (db: number) => Math.pow(10, db / 20);
 
@@ -82,7 +95,9 @@ class NamProcessor extends AudioWorkletProcessor {
   // Frames left in the post-model-swap fade-in.
   private fadeInRemaining = 0;
 
-  // Frames of silence the model has yet to run on; it is loaded settled.
+  // Without an input a model runs on silence for as long as it takes to
+  // settle. Frames it takes, and frames left; it is loaded settled.
+  private settleFrames = 0;
   private unsettledFrames = 0;
   // The frame after the last one rendered.
   private renderedUntil = 0;
@@ -145,6 +160,7 @@ class NamProcessor extends AudioWorkletProcessor {
           // view must be re-derived.
           this.bufferView = null;
           this.hasModel = true;
+          this.settleFrames = request.memoryFrames + DC_BLOCKER_FRAMES;
           this.unsettledFrames = 0;
           this.fadeInRemaining = FADE_IN_FRAMES;
           this.updateTrim();
@@ -284,18 +300,14 @@ class NamProcessor extends AudioWorkletProcessor {
     return buffer;
   }
 
-  /**
-   * A browser may not call process() on a node that only feeds nodes cut off
-   * from the destination, and its model would hold the last note until they
-   * are connected again. Whichever processor is rendered runs the silence for
-   * the ones that are not.
-   */
-  private settleIfNotRendered(): void {
+  /** Run a quantum of the silence missed, if there is any to run. */
+  settleIfNotRendered(): void {
     if (this.unsettledFrames === 0) return;
     const missed = currentFrame - this.renderedUntil;
     if (missed <= 0) return;
     const frames = Math.min(missed, RENDER_QUANTUM_FRAMES);
     this.renderSilence(this.module!, frames);
+    this.fadeInRemaining = Math.max(0, this.fadeInRemaining - frames);
     this.renderedUntil += frames;
   }
 
@@ -311,9 +323,7 @@ class NamProcessor extends AudioWorkletProcessor {
   ): boolean {
     if (this.destroyed) return false;
 
-    for (let i = 0; i < processors.length; i++) {
-      processors[i].settleIfNotRendered();
-    }
+    settleNotRendered();
 
     const input = inputs[0];
     const output = outputs[0];
@@ -344,12 +354,7 @@ class NamProcessor extends AudioWorkletProcessor {
     if (inputChannel === null) {
       // No input is silence: let the model ring out.
       const buffer = this.renderSilence(this.module!, frames);
-      for (let i = 0; i < frames; i++) {
-        outputChannel[i] = buffer[i];
-        if (Math.abs(buffer[i]) > INAUDIBLE) {
-          this.unsettledFrames = SETTLE_FRAMES;
-        }
-      }
+      for (let i = 0; i < frames; i++) outputChannel[i] = buffer[i];
     } else if (this.module === null || !this.hasModel) {
       // No model: the node is a gain stage.
       for (let i = 0; i < frames; i++) {
@@ -363,7 +368,7 @@ class NamProcessor extends AudioWorkletProcessor {
         buffer[i] = inputChannel[i] * gain;
       }
       this.module._nam_process(this.instanceId, frames);
-      this.unsettledFrames = SETTLE_FRAMES;
+      this.unsettledFrames = this.settleFrames;
       // nam_process never allocates, so the view is still valid here.
       if (frames === RENDER_QUANTUM_FRAMES) {
         outputChannel.set(buffer);

@@ -39,6 +39,8 @@ export type NamWorkletRequest =
       json: string;
       /** Raw NAM-core slimmable size; negative = full model. */
       slimSize: number;
+      /** Frames of silence after which the model has forgotten its input. */
+      memoryFrames: number;
     }
   | { type: 'unload-model'; requestId: number }
   | { type: 'set-slim-size'; requestId: number; slimSize: number }
