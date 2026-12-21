@@ -96,14 +96,20 @@
       const play = $('play');
       const files = $('files');
       let rig;
-      let sources = [];
 
-      const loadModel = async () =>
-        rig.amp.loadModel(await fetchModel(models[$('model').value].url));
-      const loadIr = async () => {
+      async function loadModel({ amp }) {
+        const model = models[$('model').value];
+        const data = await fetchModel(model.url);
+        if (amp === rig?.amp && model === models[$('model').value])
+          await amp.loadModel(data);
+      }
+
+      async function loadIr({ context, cab }) {
         const ir = irs[$('ir').value];
-        rig.cab.load(await fetchIr(rig.context, ir.url), { mix: ir.mix });
-      };
+        const data = await fetchIr(context, ir.url);
+        if (cab === rig?.cab && ir === irs[$('ir').value])
+          cab.load(data, { mix: ir.mix });
+      }
 
       async function start(context) {
         const engine = await NamEngine.attach(context);
@@ -115,10 +121,14 @@
         backing.connect(context.destination);
         rig = { context, amp, cab, chain, backing };
 
-        await Promise.all([loadModel(), loadIr()]);
         chain.setBypass($('bypass').checked);
         amp.inputGain.value = Number($('gain').value);
-        await amp.setNormalize($('normalize').checked);
+        await Promise.all([
+          loadModel(rig),
+          loadIr(rig),
+          amp.setNormalize($('normalize').checked),
+        ]);
+        await loop(rig);
       }
 
       async function loop({ context, chain, backing }) {
@@ -135,6 +145,7 @@
         const end = band
           ? Math.min(guitar.duration, band.duration)
           : guitar.duration;
+        const when = context.currentTime + 0.05;
         const add = (buffer, destination) => {
           const source = new AudioBufferSourceNode(context, {
             buffer,
@@ -142,20 +153,17 @@
             loopEnd: end,
           });
           source.connect(destination);
-          return source;
+          source.start(when);
         };
-        const tracks = [add(guitar, chain.input)];
-        if (band) tracks.push(add(band, backing));
-        backing.gain.cancelScheduledValues(0);
         backing.gain.value = Number($('level').value);
-        const when = context.currentTime + 0.05;
-        for (const source of tracks) source.start(when);
-        sources = tracks;
+        add(guitar, chain.input);
+        if (band) add(band, backing);
       }
 
       function resetLoop() {
-        for (const source of sources) source.stop();
-        sources = [];
+        // A new take must not inherit the previous amp state or reverb tail.
+        rig?.context.close();
+        rig = undefined;
         $('level').disabled = !$('mix').files.length;
         $('error').textContent = '';
       }
@@ -173,31 +181,31 @@
 
       play.onclick = async () => {
         play.disabled = files.disabled = true;
+        $('model').disabled = $('ir').disabled = true;
         $('error').textContent = '';
         let context = rig?.context;
         try {
           context ??= new AudioContext();
-          if (sources.length && context.state === 'running') {
+          if (rig && context.state === 'running') {
             await context.suspend();
           } else {
             await context.resume();
             if (!rig) await start(context);
-            if (!sources.length) await loop(rig);
           }
         } catch {
-          resetLoop();
           rig = undefined;
           await context?.close();
           $('error').textContent =
-            'Could not play these clips. Check the files and try again.';
+            'Could not play. Check your clips and connection, then try again.';
         } finally {
           files.disabled = context?.state === 'running';
           play.textContent = files.disabled ? 'Pause' : 'Play';
+          $('model').disabled = $('ir').disabled = false;
           play.disabled = false;
         }
       };
-      $('model').onchange = () => rig && loadModel();
-      $('ir').onchange = () => rig && loadIr();
+      $('model').onchange = () => rig && loadModel(rig);
+      $('ir').onchange = () => rig && loadIr(rig);
       $('bypass').onchange = e => rig?.chain.setBypass(e.target.checked);
       $('gain').oninput = e =>
         rig && (rig.amp.inputGain.value = Number(e.target.value));
