@@ -21,6 +21,13 @@
         display: block;
         margin: 1rem 0;
       }
+      fieldset {
+        min-width: 0;
+      }
+      input[type='file'] {
+        display: block;
+        max-width: 100%;
+      }
     </style>
   </head>
   <body>
@@ -41,6 +48,33 @@
     /></label>
     <label><input id="normalize" type="checkbox" checked /> Normalize</label>
 
+    <fieldset id="files">
+      <legend>Play in a mix</legend>
+      Choose short clips that start together. Pause to change files.
+      <label
+        >Dry guitar or bass (optional)
+        <input type="file" id="dry" accept="audio/*" />
+      </label>
+      <label
+        >Backing track
+        <input type="file" id="mix" accept="audio/*" />
+      </label>
+      <button id="reset" type="button">Use demo only</button>
+    </fieldset>
+    <label
+      >Backing level
+      <input
+        id="level"
+        type="range"
+        min="0"
+        max="1"
+        step="0.01"
+        value="0.25"
+        disabled
+      />
+    </label>
+    <p role="alert" id="error"></p>
+
     <script type="module">
       import {
         Chain,
@@ -59,24 +93,10 @@
       options($('model'), models);
       options($('ir'), irs);
 
+      const play = $('play');
+      const files = $('files');
       let rig;
-      const start = async () => {
-        const context = new AudioContext();
-        const engine = await NamEngine.attach(context);
-        const amp = await engine.createNode();
-        const cab = new IrNode(context);
-        const chain = new Chain(context, [amp, cab]);
-        chain.output.connect(context.destination);
-
-        const guitar = new Audio(inputs[0].url);
-        guitar.crossOrigin = 'anonymous';
-        guitar.loop = true;
-        context.createMediaElementSource(guitar).connect(chain.input);
-
-        rig = { context, amp, cab, chain, guitar };
-        await Promise.all([loadModel(), loadIr()]);
-        return rig;
-      };
+      let sources = [];
 
       const loadModel = async () =>
         rig.amp.loadModel(await fetchModel(models[$('model').value].url));
@@ -85,11 +105,96 @@
         rig.cab.load(await fetchIr(rig.context, ir.url), { mix: ir.mix });
       };
 
-      $('play').onclick = async () => {
-        const { guitar } = rig ?? (await start());
-        if (guitar.paused) await guitar.play();
-        else guitar.pause();
-        $('play').textContent = guitar.paused ? 'Play' : 'Pause';
+      async function start(context) {
+        const engine = await NamEngine.attach(context);
+        const amp = await engine.createNode();
+        const cab = new IrNode(context);
+        const chain = new Chain(context, [amp, cab]);
+        chain.output.connect(context.destination);
+        const backing = context.createGain();
+        backing.connect(context.destination);
+        rig = { context, amp, cab, chain, backing };
+
+        await Promise.all([loadModel(), loadIr()]);
+        chain.setBypass($('bypass').checked);
+        amp.inputGain.value = Number($('gain').value);
+        await amp.setNormalize($('normalize').checked);
+      }
+
+      async function loop({ context, chain, backing }) {
+        const dry = $('dry').files[0];
+        const mix = $('mix').files[0];
+        const decode = async file =>
+          context.decodeAudioData(await file.arrayBuffer());
+        const [guitar, band] = await Promise.all([
+          dry ? decode(dry) : fetch(inputs[0].url).then(decode),
+          mix && decode(mix),
+        ]);
+
+        // One clock and one loop boundary, even with different trailing silence.
+        const end = band
+          ? Math.min(guitar.duration, band.duration)
+          : guitar.duration;
+        const add = (buffer, destination) => {
+          const source = new AudioBufferSourceNode(context, {
+            buffer,
+            loop: true,
+            loopEnd: end,
+          });
+          source.connect(destination);
+          return source;
+        };
+        const tracks = [add(guitar, chain.input)];
+        if (band) tracks.push(add(band, backing));
+        backing.gain.cancelScheduledValues(0);
+        backing.gain.value = Number($('level').value);
+        const when = context.currentTime + 0.05;
+        for (const source of tracks) source.start(when);
+        sources = tracks;
+      }
+
+      function resetLoop() {
+        for (const source of sources) source.stop();
+        sources = [];
+        $('level').disabled = !$('mix').files.length;
+        $('error').textContent = '';
+      }
+      files.onchange = resetLoop;
+      $('reset').onclick = () => {
+        $('dry').value = $('mix').value = '';
+        resetLoop();
+      };
+      $('level').oninput = e =>
+        rig?.backing.gain.setTargetAtTime(
+          Number(e.target.value),
+          rig.context.currentTime,
+          0.01
+        );
+
+      play.onclick = async () => {
+        play.disabled = files.disabled = true;
+        $('error').textContent = '';
+        let context = rig?.context;
+        try {
+          context ??= new AudioContext();
+          if (sources.length && context.state === 'running') {
+            await context.suspend();
+          } else {
+            await context.resume();
+            if (!rig) await start(context);
+            if (!sources.length) await loop(rig);
+          }
+        } catch {
+          resetLoop();
+          rig = undefined;
+          await context?.close();
+          $('error').textContent =
+            'Could not play these clips. Check the files and try again.';
+        } finally {
+          files.disabled = context?.state === 'running';
+          play.textContent = files.disabled ? 'Pause' : 'Play';
+          play.disabled = false;
+        }
       };
       $('model').onchange = () => rig && loadModel();
       $('ir').onchange = () => rig && loadIr();

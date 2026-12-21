@@ -188,6 +188,13 @@ To hear it, serve the repository root and open `examples/`:
 npx serve .
 ```
 
+To hear a capture in a mix, choose a short backing track under **Play in a mix**.
+Add a dry guitar or bass clip from the same take, or leave it empty to use the
+demo guitar. Export both clips from the same start point. **Play** loops them
+together to the end of the shorter clip. Only the dry part goes through the rig.
+Adjust **Backing level** while switching models, or set it to zero to listen solo.
+Pause to change clips. Your files stay in the browser.
+
 ### Rebuilding the wasm engine
 
 Only needed after changing `wasm/`, `core/` or `nam-a2-engine/`. Requires [Emscripten](https://emscripten.org):
