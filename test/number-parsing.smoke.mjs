@@ -119,11 +119,19 @@ for (const name of ['deluxe-a2.nam', 'deluxe.nam']) {
   const times = [];
   for (let i = 0; i < 15; i++) {
     const start = performance.now();
-    load(json);
+    if (!load(json)) break;
     times.push(performance.now() - start);
   }
   times.sort((a, b) => a - b);
-  console.log(`     ${name} loads in ${times[7].toFixed(1)} ms (median of 15)`);
+  // A time only means something if every load succeeded.
+  const loaded = times.length === 15;
+  check(
+    `${name} loads`,
+    loaded,
+    loaded
+      ? `median of 15: ${times[7].toFixed(1)} ms`
+      : M.UTF8ToString(M._nam_getLastError()).slice(0, 70)
+  );
 }
 
 M._nam_destroyInstance(id);

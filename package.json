@@ -47,6 +47,7 @@
     "test": "node test/engine.smoke.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "posttest": "node test/number-parsing.smoke.mjs",
     "prepublishOnly": "npm run format:check && npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {

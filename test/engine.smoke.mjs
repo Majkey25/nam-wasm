@@ -6,7 +6,7 @@
 //
 // Usage: npm test
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,7 +60,7 @@ function processSeconds(M, id, seconds = 1) {
   return Math.sqrt(sumSquares / n);
 }
 
-const createNamEngine = (await import(enginePath)).default;
+const createNamEngine = (await import(pathToFileURL(enginePath))).default;
 const M = await createNamEngine({ wasmBinary: await readFile(wasmPath) });
 
 check(
