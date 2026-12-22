@@ -246,13 +246,23 @@ for (const name of ['deluxe.nam', '5153.nam']) {
       ],
     }),
   };
-  const cases = Object.entries(models).map(m => [...m, 48000]);
-  cases.push(['half-second echo at 96 kHz', echo(24001), 96000]);
-  for (const [name, model, sampleRate] of cases) {
+  const cases = Object.entries(models).map(([name, model]) => [
+    name,
+    JSON.stringify(model),
+    48000,
+  ]);
+  const second = JSON.stringify(echo(48001));
+  cases.push(
+    ['half-second echo at 96 kHz', JSON.stringify(echo(24001)), 96000],
+    // Text that NAM core reads and JSON.parse() does not.
+    ['one-second echo after a byte order mark', '\ufeff' + second, 48000],
+    ['one-second echo before a NUL', second + '\0', 48000]
+  );
+  for (const [name, json, sampleRate] of cases) {
     for (const rendered of [true, false]) {
       const scope = new Scope({ sampleRate });
-      const node = await scope.node(JSON.stringify(model));
-      const reference = await scope.node(JSON.stringify(model));
+      const node = await scope.node(json);
+      const reference = await scope.node(json);
       const rest = quanta =>
         scope
           .render(
@@ -297,6 +307,31 @@ for (const [name, file, memory] of [
     check(
       `${name}, ${rendered ? 'no input' : 'cut off'}: settles, then idles`,
       settling >= least && settling <= most && scope.modelRuns === settling,
+      `${settling} quanta`
+    );
+  }
+}
+
+// The worklet can be newer than the page's code, which then sends no figure.
+// It comes to the right one itself, and does not trust an impossible one.
+{
+  const echoFile = JSON.stringify(echo(30001));
+  for (const sent of [undefined, null, '30001', NaN, -1, 1e300, Infinity]) {
+    const scope = new Scope();
+    const node = await scope.node();
+    const post = node.port.postMessage;
+    node.port.postMessage = message => post({ ...message, memoryFrames: sent });
+    await node.loadModel(echoFile);
+    scope.render(20, [node, note]);
+    scope.modelRuns = 0;
+    scope.render(400, [node, null]);
+    const settling = scope.modelRuns;
+    scope.render(100, [node, null]);
+    check(
+      `memory sent as ${typeof sent} ${sent}: settles, then idles`,
+      settling >= Math.ceil(30001 / QUANTUM) &&
+        settling <= Math.ceil((30001 + SAMPLE_RATE / 4) / QUANTUM) &&
+        scope.modelRuns === settling,
       `${settling} quanta`
     );
   }

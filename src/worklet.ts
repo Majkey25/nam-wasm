@@ -16,6 +16,7 @@
  * relative imports.
  */
 import createNamEngine, { NamEngineModule } from './wasm/nam-engine.js';
+import { isMemoryFrames, modelMemoryFrames } from './memory';
 import {
   INPUT_GAIN,
   NAM_PROCESSOR_NAME,
@@ -162,7 +163,11 @@ class NamProcessor extends AudioWorkletProcessor {
           // view must be re-derived.
           this.bufferView = null;
           this.hasModel = true;
-          this.settleFrames = request.memoryFrames + DC_BLOCKER_FRAMES;
+          this.settleFrames =
+            DC_BLOCKER_FRAMES +
+            (isMemoryFrames(request.memoryFrames)
+              ? request.memoryFrames
+              : modelMemoryFrames(request.json, sampleRate));
           this.unsettledFrames = 0;
           this.fadeInRemaining = FADE_IN_FRAMES;
           this.updateTrim();

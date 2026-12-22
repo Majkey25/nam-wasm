@@ -10,6 +10,13 @@
  */
 const RECURRENT_FRAMES = 24000;
 
+/** No model remembers more: its history is floats in a heap of 512 MB. */
+const MAX_FRAMES = 2 ** 27;
+
+/** Whether a figure can be a model's memory. */
+export const isMemoryFrames = (frames: unknown): frames is number =>
+  typeof frames === 'number' && frames >= 0 && frames <= MAX_FRAMES;
+
 /** The parts of a .nam file that say how far back it hears. */
 interface ModelFile {
   architecture: string;
@@ -73,8 +80,10 @@ function memory(model: ModelFile, sampleRate: number): number {
 /** Frames a model remembers, running at `sampleRate`. */
 export function modelMemoryFrames(json: string, sampleRate: number): number {
   try {
-    const frames = memory(JSON.parse(json), sampleRate);
-    if (Number.isFinite(frames)) return frames;
+    // NAM core skips a byte order mark and stops at a NUL; JSON.parse() throws.
+    const text = json.replace(/^\ufeff|\0[^]*/g, '');
+    const frames = memory(JSON.parse(text), sampleRate);
+    if (isMemoryFrames(frames)) return frames;
   } catch {
     // Not a model: loading it reports why.
   }
