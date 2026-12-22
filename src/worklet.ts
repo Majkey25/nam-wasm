@@ -55,21 +55,26 @@ const INAUDIBLE = 1e-6;
 // One wasm module per worklet scope, created on the first node's init.
 let modulePromise: Promise<NamEngineModule> | null = null;
 
-// The scope's initialized processors, and the frame they were last checked.
+// The scope's initialized processors, and the frame of this quantum.
 const processors: NamProcessor[] = [];
-let checkedFrame = -1;
+let quantumFrame = -1;
 
 /**
  * A browser may not call process() on a node that only feeds nodes cut off
  * from the destination, and its model would hold the last note until they are
  * connected again. The first processor rendered in a quantum runs the silence
  * for the ones that were not in the last.
+ *
+ * currentFrame is no count of quanta: Chromium leaves it as it was when the
+ * graph is being changed, and it jumps the next time. But it is the same for
+ * every node in a quantum, so one that is rendered has been at each value.
  */
-function settleNotRendered(): void {
-  if (checkedFrame === currentFrame) return;
-  checkedFrame = currentFrame;
+function settleNotRendered(frames: number): void {
+  if (quantumFrame === currentFrame) return;
+  const lastFrame = quantumFrame;
+  quantumFrame = currentFrame;
   for (let i = 0; i < processors.length; i++) {
-    processors[i].settleIfNotRendered();
+    processors[i].settleIfNotRendered(lastFrame, frames);
   }
 }
 
@@ -102,8 +107,8 @@ class NamProcessor extends AudioWorkletProcessor {
   // settle. Frames it takes at most, and frames left; it is loaded settled.
   private settleFrames = 0;
   private unsettledFrames = 0;
-  // The frame after the last one rendered.
-  private renderedUntil = 0;
+  // The frame of the last quantum rendered.
+  private renderedFrame = -1;
 
   // Input calibration: the interface's full-scale level, and the trim that
   // brings it to the level the loaded model was captured at.
@@ -314,15 +319,11 @@ class NamProcessor extends AudioWorkletProcessor {
     return buffer;
   }
 
-  /** Run a quantum of the silence missed, if there is any to run. */
-  settleIfNotRendered(): void {
-    if (this.unsettledFrames === 0) return;
-    const missed = currentFrame - this.renderedUntil;
-    if (missed <= 0) return;
-    const frames = Math.min(missed, RENDER_QUANTUM_FRAMES);
+  /** Run the silence of the last quantum, if it was not rendered in it. */
+  settleIfNotRendered(lastFrame: number, frames: number): void {
+    if (this.unsettledFrames === 0 || this.renderedFrame === lastFrame) return;
     this.renderSilence(this.module!, frames);
     this.fadeInRemaining = Math.max(0, this.fadeInRemaining - frames);
-    this.renderedUntil += frames;
   }
 
   /**
@@ -337,8 +338,6 @@ class NamProcessor extends AudioWorkletProcessor {
   ): boolean {
     if (this.destroyed) return false;
 
-    settleNotRendered();
-
     const input = inputs[0];
     const output = outputs[0];
     if (!output || output.length === 0) return true;
@@ -346,7 +345,8 @@ class NamProcessor extends AudioWorkletProcessor {
     const inputChannel = input && input.length > 0 ? input[0] : null;
     const frames = outputChannel.length;
 
-    this.renderedUntil = currentFrame + frames;
+    settleNotRendered(frames);
+    this.renderedFrame = currentFrame;
 
     const inputTarget = parameters[INPUT_GAIN][0] * this.trim;
     const outputTarget = parameters[OUTPUT_GAIN][0];

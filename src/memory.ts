@@ -5,8 +5,9 @@
  */
 
 /**
- * A recurrent model has no such limit. Half a second at 48 kHz is what NAM
- * core takes to settle one; a model it does not know gets the same.
+ * A recurrent model has no such limit. NAM core takes half a second at the
+ * model's rate to settle one; this is for one that does not state it, and for
+ * a file that cannot be read here.
  */
 const RECURRENT_FRAMES = 24000;
 
@@ -73,7 +74,7 @@ function memory(model: ModelFile, sampleRate: number): number {
     case 'Sequential':
       return sum(config.models.map(child => memory(child, sampleRate)));
     default:
-      return RECURRENT_FRAMES;
+      return model.sample_rate! > 0 ? model.sample_rate! / 2 : RECURRENT_FRAMES;
   }
 }
 

@@ -71,6 +71,11 @@ class Scope {
   destination = {};
   audioWorklet = { addModule: async () => {} };
   frame = 0;
+  /** Set to a random source, nodes are rendered in a different order each time. */
+  shuffle = null;
+  /** Set to one, currentFrame sticks half the time, and is `behind`. */
+  stick = null;
+  behind = 0;
   /** nam_process() calls made so far, by any processor. */
   modelRuns = 0;
 
@@ -84,7 +89,9 @@ class Scope {
       },
       registerProcessor: (_, ctor) => (this.Processor = ctor),
     };
-    Object.defineProperty(scope, 'currentFrame', { get: () => this.frame });
+    Object.defineProperty(scope, 'currentFrame', {
+      get: () => this.frame - this.behind,
+    });
     vm.runInNewContext(workletCode, scope);
   }
 
@@ -122,11 +129,15 @@ class Scope {
   render(quanta, ...pairs) {
     const outputs = pairs.map(() => new Float32Array(quanta * this.quantum));
     for (let q = 0; q < quanta; q++) {
-      this.renderNode(this.silentNode, null);
-      pairs.forEach(([node, input], i) =>
-        outputs[i].set(this.renderNode(node, input), q * this.quantum)
-      );
+      const order = [-1, ...pairs.keys()];
+      if (this.shuffle) order.sort(() => this.shuffle() - 0.5);
+      for (const i of order) {
+        if (i < 0) this.renderNode(this.silentNode, null);
+        else outputs[i].set(this.renderNode(...pairs[i]), q * this.quantum);
+      }
       this.frame += this.quantum;
+      const stuck = this.stick !== null && this.stick() < 0.5;
+      this.behind = stuck ? this.behind + this.quantum : 0;
     }
     return outputs;
   }
@@ -159,6 +170,16 @@ const wrap = (architecture, config) => ({
   weights: [],
   sample_rate: 48000,
 });
+
+/** An LSTM with one unit, which puts out nothing. */
+const recurrent = sample_rate =>
+  JSON.stringify({
+    version: '0.7.0',
+    architecture: 'LSTM',
+    config: { input_size: 1, hidden_size: 1, num_layers: 1 },
+    weights: Array(16).fill(0),
+    sample_rate,
+  });
 
 /** Below this nothing is heard: -100 dB. */
 const INAUDIBLE = 1e-5;
@@ -286,12 +307,61 @@ for (const name of ['deluxe.nam', '5153.nam']) {
 
 const json = await model('5153.nam');
 
+const random = () => {
+  let seed = 1;
+  return () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+};
+
+// While the graph is changed, Chromium's currentFrame can stand still and then
+// jump, and nodes come up in another order. A model that plays through that is
+// given its input and nothing else, and one that is cut off settles.
+{
+  const run = async wild => {
+    const scope = new Scope();
+    if (wild) [scope.shuffle, scope.stick] = [random(), random()];
+    const node = await scope.node(json);
+    const away = await scope.node(json);
+    const [start] = scope.render(40, [node, note], [away, note]);
+    const [middle] = scope.render(3 * REST, [node, note]);
+    scope.modelRuns = 0;
+    const [end, replay] = scope.render(40, [node, note], [away, silence]);
+    return { outputs: [start, middle, end], replay, runs: scope.modelRuns };
+  };
+  const calm = await run(false);
+  const wild = await run(true);
+  check(
+    'a stuck clock and a changing order add nothing to a playing model',
+    wild.outputs.every((x, i) => difference(x, calm.outputs[i]) === 0) &&
+      wild.runs === calm.runs
+  );
+  check(
+    'and one that is cut off settles all the same',
+    peak(wild.replay) < INAUDIBLE,
+    `replay ${db(peak(wild.replay))}`
+  );
+}
+for (const quanta of [1, 2, 5, 40]) {
+  const scope = new Scope();
+  scope.shuffle = random();
+  const node = await scope.node(json);
+  const reference = await scope.node(json);
+  scope.render(40, [node, note], [reference, note]);
+  scope.render(quanta, [reference, silence]);
+  const [back, expected] = scope.render(40, [node, note], [reference, note]);
+  check(
+    `cut off for ${quanta} quanta: keeps time`,
+    difference(back, expected) === 0
+  );
+}
+
 // The work is bounded: what the model remembers, and no more than a quarter of
 // a second for the DC blocker. Rendered or not.
 for (const [name, file, memory] of [
   ['A1', await model('deluxe.nam'), 4092],
   ['A2', json, 6346],
   ['half-second echo', JSON.stringify(echo(24001)), 24001],
+  ['recurrent, 48 kHz', recurrent(48000), 24000],
+  ['recurrent, 96 kHz', recurrent(96000), 48000],
 ]) {
   const least = Math.ceil(memory / QUANTUM);
   const most = Math.ceil((memory + SAMPLE_RATE / 4) / QUANTUM);
