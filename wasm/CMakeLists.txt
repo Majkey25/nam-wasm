@@ -22,7 +22,7 @@ set(NAM_A2_ENGINE_SOURCES
 	${NAM_A2_ENGINE}/adapters/nam-core/a2_engine_dsp.cpp
 )
 
-add_executable(nam-engine nam-engine.cpp ${NAM_SOURCES} ${NAM_A2_ENGINE_SOURCES})
+add_executable(nam-engine nam-engine.cpp fast-strtod.cpp ${NAM_SOURCES} ${NAM_A2_ENGINE_SOURCES})
 
 target_include_directories(nam-engine PRIVATE
 	../core
@@ -86,4 +86,6 @@ target_link_options(nam-engine PRIVATE
 	-sFILESYSTEM=0
 	# No eval() in the glue (CSP-friendly)
 	-sDYNAMIC_EXECUTION=0
+	# Route strtod() through fast-strtod.cpp: it is most of a model load
+	-Wl,--wrap=strtod
 )
