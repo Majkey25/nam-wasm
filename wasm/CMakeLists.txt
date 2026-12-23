@@ -54,6 +54,12 @@ set_target_properties(nam-engine PROPERTIES
 # every player shares. Near-zero cost on the audio path.
 target_compile_options(nam-engine PRIVATE -Os -msimd128 -fwasm-exceptions)
 
+# NAM core runs every model that isn't A2 (A1 and LSTM), and its speed comes
+# from Eigen. Eigen has no wasm SIMD of its own, but Emscripten translates SSE
+# intrinsics to simd128, so with SSE enabled Eigen vectorizes. -O2, because
+# -Os keeps the compiler from vectorizing the small matrix loops.
+set_source_files_properties(${NAM_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-msse4.2")
+
 target_link_options(nam-engine PRIVATE
 	-Os
 	-fwasm-exceptions
