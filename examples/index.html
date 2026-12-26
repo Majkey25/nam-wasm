@@ -185,7 +185,9 @@
         $('error').textContent = '';
         let context = rig?.context;
         try {
-          context ??= new AudioContext();
+          // All models in the example library expect 48 kHz. Let Web Audio
+          // convert the clips and device output at the context boundary.
+          context ??= new AudioContext({ sampleRate: 48000 });
           if (rig && context.state === 'running') {
             await context.suspend();
           } else {
