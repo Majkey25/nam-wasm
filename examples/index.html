@@ -206,8 +206,23 @@
           play.disabled = false;
         }
       };
-      $('model').onchange = () => rig && loadModel(rig);
-      $('ir').onchange = () => rig && loadIr(rig);
+      async function change(select, load) {
+        const current = rig;
+        if (!current) return;
+        const value = select.value;
+        try {
+          await load(current);
+        } catch {
+          if (current !== rig || select.value !== value) return;
+          resetLoop();
+          files.disabled = false;
+          play.textContent = 'Play';
+          $('error').textContent =
+            'Could not load this selection. Check your connection and try again.';
+        }
+      }
+      $('model').onchange = e => change(e.target, loadModel);
+      $('ir').onchange = e => change(e.target, loadIr);
       $('bypass').onchange = e => rig?.chain.setBypass(e.target.checked);
       $('gain').oninput = e =>
         rig && (rig.amp.inputGain.value = Number(e.target.value));
