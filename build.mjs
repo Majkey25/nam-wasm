@@ -2,6 +2,7 @@
 // worklet and the wasm binary beside it.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 
 rmSync('dist', { recursive: true, force: true });
@@ -29,4 +30,7 @@ await build({
 });
 
 copyFileSync('src/wasm/nam-engine.wasm', 'dist/nam-engine.wasm');
-execFileSync('npx', ['tsc', '-p', 'tsconfig.json'], { stdio: 'inherit' });
+const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc');
+execFileSync(process.execPath, [tsc, '-p', 'tsconfig.json'], {
+  stdio: 'inherit',
+});
